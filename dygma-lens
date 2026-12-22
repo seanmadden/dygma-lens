@@ -1,0 +1,718 @@
+#!/usr/bin/python3
+"""dygma-lens: Bazecor's Layer Lens as a native Wayland overlay.
+
+Bazecor draws its Layer Lens in an Electron window that asks to be
+always-on-top at a fixed position. Wayland gives neither to a normal window,
+so on Plasma the Lens cannot float over other apps. This program shows the
+same picture in a layer-shell surface, which KWin does keep on top:
+
+  * layer changes are read from the keyboard's vendor HID report, the same
+    one Bazecor listens to (hidraw can be shared, so Bazecor may run too);
+  * the keymap comes from the newest Bazecor backup of the keyboard;
+  * the drawing is Bazecor's own Lens page, taken from the installed
+    AppImage and shown in a WebKit view.
+
+The overlay takes no keyboard focus and passes every click through.
+
+Settings: ~/.config/dygma-lens/config.toml (all keys optional, see DEFAULTS).
+"""
+
+import argparse
+import glob
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+import cairo
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+gi.require_version("WebKit2", "4.1")
+from gi.repository import Gdk, GLib, Gtk, GtkLayerShell, WebKit2  # noqa: E402
+
+try:
+    from gi.repository import GLibUnix
+    on_signal = GLibUnix.signal_add
+except ImportError:
+    on_signal = GLib.unix_signal_add
+
+HOME = os.path.expanduser("~")
+CONFIG_FILE = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", HOME + "/.config"), "dygma-lens", "config.toml"
+)
+CACHE_DIR = os.path.join(
+    os.environ.get("XDG_CACHE_HOME", HOME + "/.cache"), "dygma-lens"
+)
+BAZECOR_CONFIG = HOME + "/.config/Bazecor/config.json"
+RENDERER_IN_APPIMAGE = "usr/lib/bazecor/resources/app/.webpack/renderer/lens_window"
+
+DEFAULTS = {
+    # Where the overlay sits: top, bottom, center, or a corner such as
+    # "bottom-right". margin is the gap to the screen edge in pixels.
+    "position": "bottom",
+    "margin": 48,
+    "width": 1100,
+    # Which screen: unset lets KWin pick the active one. Otherwise a number
+    # (0 is the first screen) or part of the monitor's model name.
+    "monitor": None,
+    # The next five default to what is set in Bazecor's own Lens settings.
+    "opacity": None,            # 0.1 to 1
+    "layout": None,             # keyboard language, e.g. "en-US"
+    "show_underglow": None,
+    "auto_show": None,          # show when the layer changes
+    "hide_after_ms": None,      # 0 keeps it up for as long as the layer is on
+    "fade_ms": 120,
+    # Keyboard product to prefer when several are plugged in.
+    "product": None,
+    # Folder holding Bazecor's lens_window/index.js, to skip the AppImage.
+    "renderer_dir": None,
+}
+
+# From Bazecor 1.14 (LENS_PRODUCTS, LENS_VIEW_BOX and the overlay packet).
+VENDOR_ID = 0x35EF
+PRODUCTS = {
+    "Sonsei": dict(pids=(0x31,), keys=60, colors=56, rgbw=False, box=(997, 462)),
+    "Defy": dict(pids=(0x10, 0x12), keys=80, colors=178, rgbw=True, box=(1101, 515)),
+    "Raise2": dict(pids=(0x21, 0x23), keys=80, colors=176, rgbw=True, box=(1094, 430)),
+}
+VENDOR_USAGE_PAGE = bytes((0x06, 0x00, 0xFF))  # "Usage Page (0xFF00)"
+MAGIC = 0xAA
+PKT_OVERLAY, PKT_LAYER, PKT_OVERLAY_TAP, PKT_OVERLAY_HOLD = 1, 2, 3, 4
+EV_RELEASE, EV_TAP, EV_HOLD = 0, 1, 2
+
+VERBOSE = False
+
+
+def log(*a):
+    print("dygma-lens:", *a, file=sys.stderr, flush=True)
+
+
+def debug(*a):
+    if VERBOSE:
+        log(*a)
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+# ── settings ────────────────────────────────────────────────────────────────
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONFIG_FILE, "rb") as f:
+            user = tomllib.load(f)
+    except FileNotFoundError:
+        user = {}
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        log(f"ignoring {CONFIG_FILE}: {e}")
+        user = {}
+    for k, v in user.items():
+        if k in cfg:
+            cfg[k] = v
+        else:
+            log(f"unknown setting '{k}' in {CONFIG_FILE}")
+    lens = read_json(BAZECOR_CONFIG).get("lens", {})
+    for mine, theirs, fallback in (
+        ("opacity", "opacity", 0.85),
+        ("layout", "layout", "en-US"),
+        ("show_underglow", "showUnderglow", False),
+        ("auto_show", "overlayAutoShow", True),
+        ("hide_after_ms", "overlayAutoShowDuration", 3000),
+    ):
+        if cfg[mine] is None:
+            cfg[mine] = lens.get(theirs, fallback)
+    cfg["opacity"] = max(0.1, min(1.0, float(cfg["opacity"])))
+    return cfg
+
+
+# ── keymap model, from the newest Bazecor backup ────────────────────────────
+
+
+def numbers(text):
+    out = []
+    for tok in (text or "").split():
+        try:
+            out.append(int(tok))
+        except ValueError:
+            out.append(0)
+    return out
+
+
+def chunks(seq, size):
+    return [seq[i:i + size] for i in range(0, len(seq), size)]
+
+
+def parse_palette(text, rgbw):
+    n = numbers(text)
+    out = []
+    step = 4 if rgbw else 3
+    for i in range(0, len(n) - step + 1, step):
+        r, g, b = n[i:i + 3]
+        w = n[i + 3] if rgbw else 0
+        r, g, b = (min(255, max(0, c) + max(0, w)) for c in (r, g, b))
+        out.append({"r": r, "g": g, "b": b, "w": w, "rgb": f"rgb({r},{g},{b})"})
+    return out
+
+
+def parse_combos(text):
+    n = numbers(text)
+    if not n or n[0] <= 0:
+        return []
+    new_format = len(n) == 1 + 32 * (4 + 3)
+    keys = 4 if new_format else 6
+    size = keys + 3
+    out = []
+    for i in range(n[0]):
+        at = 1 + i * size
+        if at + size > len(n):
+            break
+        positions = [p for p in n[at:at + keys] if p != 255]
+        layer, flags = n[at + keys], n[at + keys + 1]
+        if new_format and layer == 255:
+            layer = -1  # any layer
+        out.append({"positions": positions if flags & 1 else [], "layer": layer})
+    return out
+
+
+def names_of(neuron, key, backup, command):
+    items = neuron.get(key)
+    if isinstance(items, list):
+        return [i.get("name") or "" for i in sorted(items, key=lambda i: i.get("id", 0))]
+    raw = (backup.get(command) or "").strip()
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(x) for x in parsed]
+    except ValueError:
+        pass
+    return raw.split()
+
+
+def find_backup(product):
+    """Newest backup file for this product, or None."""
+    cfg = read_json(BAZECOR_CONFIG)
+    folders = []
+    kb = cfg.get("lens", {}).get("keyboards", {}).get(product)
+    if kb and kb.get("backupFolder") and kb.get("neuronID"):
+        folders.append(os.path.join(kb["backupFolder"], product, kb["neuronID"]))
+    root = cfg.get("settings", {}).get("backupFolder") or HOME + "/Dygma/Backups"
+    folders.append(os.path.join(root, product, "*"))
+    for folder in folders:
+        files = glob.glob(os.path.join(folder, "*.json"))
+        if files:
+            return max(files, key=os.path.getmtime)
+    return None
+
+
+def load_model(product, path):
+    spec = PRODUCTS[product]
+    data = read_json(path)
+    backup = {b.get("command"): b.get("data", "") for b in data.get("backup", [])}
+    neuron = data.get("neuron") or {}
+    default = numbers(backup.get("settings.defaultLayer"))
+    wireless = (neuron.get("device") or {}).get("info", {}).get("keyboardType")
+    lens_kb = read_json(BAZECOR_CONFIG).get("lens", {}).get("keyboards", {}).get(product, {})
+    return {
+        "product": product,
+        "keyboardType": lens_kb.get("keyboardType") or wireless or "wired",
+        "keymap": chunks(numbers(backup.get("keymap.custom")), spec["keys"]),
+        "palette": parse_palette(backup.get("palette"), spec["rgbw"]),
+        "colormap": chunks(numbers(backup.get("colormap.map")), spec["colors"]),
+        "defaultLayer": default[0] if default else 0,
+        "superkeys": [c for c in chunks(numbers(backup.get("superkeys.map")), 5) if len(c) == 5],
+        "superkeyNames": names_of(neuron, "superkeys", backup, "superkeys.names"),
+        "macroNames": names_of(neuron, "macros", backup, "macros.names"),
+        "layerNames": names_of(neuron, "layers", backup, "layers.names"),
+        "combos": parse_combos(backup.get("combos.map")),
+    }
+
+
+# ── Bazecor's Lens page ─────────────────────────────────────────────────────
+
+
+def renderer_page(cfg):
+    """Path of an HTML page that loads Bazecor's Lens script."""
+    src_dir = cfg["renderer_dir"]
+    stamp = "custom:" + str(src_dir)
+    appimage = None
+    if not src_dir:
+        exe = shutil.which("bazecor")
+        if exe:
+            appimage = os.path.realpath(exe)
+            st = os.stat(appimage)
+            stamp = f"{appimage}:{st.st_size}:{int(st.st_mtime)}"
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    script = os.path.join(CACHE_DIR, "lens.js")
+    stamp_file = os.path.join(CACHE_DIR, "source")
+    try:
+        with open(stamp_file) as f:
+            fresh = f.read() == stamp and os.path.exists(script)
+    except OSError:
+        fresh = False
+    if not fresh:
+        if src_dir:
+            shutil.copyfile(os.path.join(src_dir, "index.js"), script)
+        elif not extract_from_appimage(appimage, script):
+            if os.path.exists(script):
+                log("could not refresh the Lens page from Bazecor, using the cached copy")
+            else:
+                sys.exit(
+                    "dygma-lens: cannot find Bazecor's Lens page. Install Bazecor 1.14 or "
+                    "newer, or set renderer_dir in " + CONFIG_FILE
+                )
+        with open(stamp_file, "w") as f:
+            f.write(stamp)
+    page = os.path.join(CACHE_DIR, "lens.html")
+    with open(page, "w") as f:
+        f.write(
+            '<!doctype html><html><head><meta charset="UTF-8"><style>'
+            "html,body{background:transparent!important;overflow:hidden}"
+            f"html{{opacity:0;transition:opacity {int(cfg['fade_ms'])}ms ease}}"
+            '</style><script defer src="lens.js"></script></head>'
+            '<body class="overlay"><div id="root"></div></body></html>'
+        )
+    return page
+
+
+def extract_from_appimage(appimage, dest):
+    if appimage:
+        with tempfile.TemporaryDirectory(prefix="dygma-lens-") as tmp:
+            try:
+                subprocess.run(
+                    [appimage, "--appimage-extract", RENDERER_IN_APPIMAGE + "/index.js"],
+                    cwd=tmp, check=True, timeout=60,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                shutil.copyfile(
+                    os.path.join(tmp, "squashfs-root", RENDERER_IN_APPIMAGE, "index.js"), dest
+                )
+                return True
+            except (OSError, subprocess.SubprocessError) as e:
+                debug(f"AppImage extract failed: {e}")
+    # A running Bazecor has its AppImage mounted; take the page from there.
+    for mounted in glob.glob("/tmp/.mount_[Bb]azeco*/" + RENDERER_IN_APPIMAGE + "/index.js"):
+        try:
+            shutil.copyfile(mounted, dest)
+            return True
+        except OSError:
+            pass
+    return False
+
+
+# The page talks to Electron through window.lens; this stands in for it.
+SHIM = """
+(function () {
+  const subs = { model: [], layer: [], settings: [], opacity: [] };
+  const state = %(state)s;
+  let settings = %(settings)s;
+  const sub = (kind) => (cb) => {
+    subs[kind].push(cb);
+    return () => { subs[kind] = subs[kind].filter((x) => x !== cb); };
+  };
+  const nothing = () => Promise.resolve();
+  window.lens = {
+    onModel: sub('model'), onActiveLayer: sub('layer'),
+    onSettings: sub('settings'), onOpacity: sub('opacity'),
+    getState: () => Promise.resolve(state),
+    getSettings: () => Promise.resolve(settings),
+    setOpacity: nothing, setResizeMode: nothing, setShowUnderglow: nothing,
+    setLayout: nothing, setLayerName: nothing, setOverlay: nothing,
+    setOverlayAutoShow: nothing,
+    winResize() {}, winMove() {}, winMoveBy() {},
+  };
+  window.__lensPush = (kind, value) => {
+    if (kind === 'model') { state.model = value; state.configFound = true; }
+    if (kind === 'layer') state.activeLayer = value;
+    if (kind === 'settings') settings = value;
+    subs[kind].forEach((cb) => cb(value));
+  };
+})();
+"""
+
+
+# ── keyboard HID ────────────────────────────────────────────────────────────
+
+
+def find_keyboards():
+    """Yield (hidraw device path, product) for attached Lens-capable keyboards."""
+    for sys_dir in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        try:
+            with open(sys_dir + "/device/uevent") as f:
+                uevent = dict(line.strip().split("=", 1) for line in f if "=" in line)
+            _bus, vendor, pid = (int(x, 16) for x in uevent["HID_ID"].split(":"))
+            if vendor != VENDOR_ID:
+                continue
+            with open(sys_dir + "/device/report_descriptor", "rb") as f:
+                if VENDOR_USAGE_PAGE not in f.read():
+                    continue
+        except (OSError, KeyError, ValueError):
+            continue
+        product = next((p for p, s in PRODUCTS.items() if pid in s["pids"]), None)
+        if not product:
+            name = uevent.get("HID_NAME", "").upper()
+            product = next((p for p in PRODUCTS if p.upper().rstrip("2") in name), None)
+        if product:
+            yield "/dev/" + os.path.basename(sys_dir), product
+
+
+class Keyboard:
+    """Watches the keyboard's vendor report and calls back on Lens packets."""
+
+    def __init__(self, prefer, on_connect, on_packet):
+        self.prefer, self.on_connect, self.on_packet = prefer, on_connect, on_packet
+        self.fd = None
+        self.path = None
+        self.watch = 0
+        self.warned = False
+        self.scan()
+        GLib.timeout_add_seconds(3, self.scan)
+
+    def scan(self):
+        if self.fd is not None:
+            return True
+        found = list(find_keyboards())
+        found.sort(key=lambda f: f[1] != self.prefer)
+        for path, product in found:
+            try:
+                self.fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError as e:
+                if not self.warned:
+                    log(f"cannot open {path}: {e}")
+                    self.warned = True
+                continue
+            self.path, self.warned = path, False
+            self.watch = GLib.io_add_watch(
+                self.fd, GLib.PRIORITY_DEFAULT,
+                GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.ready,
+            )
+            log(f"listening to {product} on {path}")
+            self.on_connect(product)
+            break
+        return True
+
+    def drop(self):
+        log(f"{self.path} went away")
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        self.fd, self.watch = None, 0
+
+    def ready(self, _fd, cond):
+        if cond & (GLib.IO_HUP | GLib.IO_ERR):
+            self.drop()
+            return False
+        while True:
+            try:
+                data = os.read(self.fd, 64)
+            except BlockingIOError:
+                return True
+            except OSError:
+                self.drop()
+                return False
+            if not data:
+                return True
+            # This hidraw node also carries the ordinary key reports. Only the
+            # Lens packet is looked at; everything else is dropped right here.
+            if len(data) >= 5 and data[0] == MAGIC:
+                off = 0
+            elif len(data) >= 5 and data[1] == MAGIC:
+                off = 1  # report ID first
+            else:
+                continue
+            self.on_packet(data[off + 1], data[off + 2])
+
+
+# ── the overlay ─────────────────────────────────────────────────────────────
+
+
+class Overlay:
+    def __init__(self, cfg, preview=None):
+        self.cfg = cfg
+        self.product = None
+        self.model = None
+        self.backup = None  # (path, mtime) the model was read from
+        self.layer = 0
+        self.visible = False
+        self.pinned = preview is not None  # shown by a tap, stays until tapped off
+        self.held = False  # shown by a held Lens key
+        self.timer = 0
+        self.pending = 0
+        self.loaded = False
+
+        win = self.win = Gtk.Window()
+        win.set_title("Dygma Layer Lens")
+        win.set_decorated(False)
+        win.set_app_paintable(True)
+        win.set_accept_focus(False)
+        visual = win.get_screen().get_rgba_visual()
+        if visual:
+            win.set_visual(visual)
+        GtkLayerShell.init_for_window(win)
+        GtkLayerShell.set_namespace(win, "dygma-lens")
+        GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY)
+        GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.NONE)
+        self.place()
+
+        manager = WebKit2.UserContentManager()
+        self.view = WebKit2.WebView.new_with_user_content_manager(manager)
+        self.manager = manager
+        self.view.set_background_color(Gdk.RGBA(0, 0, 0, 0))
+        self.view.get_settings().set_enable_developer_extras(False)
+        self.view.connect("load-changed", self.on_load)
+        self.view.connect("context-menu", lambda *_: True)
+        win.add(self.view)
+        self.view.show()
+        win.connect("realize", self.pass_clicks_through)
+
+        self.page = renderer_page(cfg)
+        self.keyboard = Keyboard(cfg["product"], self.on_connect, self.on_packet)
+        if self.model is None:
+            # No keyboard yet: still load a model so a preview has something to draw.
+            self.on_connect(cfg["product"] or next(
+                (p for p in PRODUCTS if find_backup(p)), "Defy"))
+        if preview is not None:
+            self.layer = preview
+        self.load_page()
+        on_signal(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, self.on_tap)
+        GLib.timeout_add_seconds(5, self.refresh_model)
+
+    # window
+
+    def place(self):
+        win, cfg = self.win, self.cfg
+        product = self.product or "Defy"
+        w, h = PRODUCTS[product]["box"]
+        width = int(cfg["width"])
+        win.set_size_request(width, round(width * h / w))
+        win.resize(width, round(width * h / w))
+        pos = str(cfg["position"]).lower()
+        edges = {
+            GtkLayerShell.Edge.TOP: "top" in pos,
+            GtkLayerShell.Edge.BOTTOM: "bottom" in pos,
+            GtkLayerShell.Edge.LEFT: "left" in pos,
+            GtkLayerShell.Edge.RIGHT: "right" in pos,
+        }
+        for edge, on in edges.items():
+            GtkLayerShell.set_anchor(win, edge, on)
+            GtkLayerShell.set_margin(win, edge, int(cfg["margin"]) if on else 0)
+        want = cfg["monitor"]
+        if want is not None:
+            display = Gdk.Display.get_default()
+            monitors = [display.get_monitor(i) for i in range(display.get_n_monitors())]
+            if isinstance(want, int):
+                chosen = monitors[want] if 0 <= want < len(monitors) else None
+            else:
+                chosen = next((m for m in monitors if str(want).lower() in
+                               f"{m.get_manufacturer()} {m.get_model()}".lower()), None)
+            if chosen:
+                GtkLayerShell.set_monitor(win, chosen)
+            else:
+                log(f"monitor {want!r} not found, letting the compositor choose")
+
+    def pass_clicks_through(self, *_):
+        self.win.input_shape_combine_region(cairo.Region())
+
+    # page
+
+    def settings_for_page(self):
+        cfg = self.cfg
+        return {
+            "enabled": True, "opacity": cfg["opacity"],
+            "showUnderglow": bool(cfg["show_underglow"]), "layout": cfg["layout"],
+            "layerNames": [], "overlayMode": True, "resizeMode": False,
+            "overlayAutoShow": bool(cfg["auto_show"]),
+            "overlayAutoShowDuration": int(cfg["hide_after_ms"]),
+        }
+
+    def load_page(self):
+        state = {"model": self.model, "activeLayer": self.layer,
+                 "configFound": self.model is not None,
+                 "activeProduct": self.product, "hidPermissionDenied": False}
+        self.manager.remove_all_scripts()
+        self.manager.add_script(WebKit2.UserScript.new(
+            SHIM % {"state": json.dumps(state),
+                    "settings": json.dumps(self.settings_for_page())},
+            WebKit2.UserContentInjectedFrames.TOP_FRAME,
+            WebKit2.UserScriptInjectionTime.START, None, None,
+        ))
+        self.loaded = False
+        self.view.load_uri(GLib.filename_to_uri(self.page, None))
+
+    def on_load(self, _view, event):
+        if event == WebKit2.LoadEvent.FINISHED:
+            self.loaded = True
+            self.push("model", self.model)
+            self.push("layer", self.layer)
+            if self.pinned:
+                self.show()
+
+    def push(self, kind, value):
+        if self.loaded:
+            self.view.evaluate_javascript(
+                f"window.__lensPush && __lensPush({json.dumps(kind)}, {json.dumps(value)})",
+                -1, None, None, None, None, None,
+            )
+
+    # model
+
+    def on_connect(self, product):
+        if product != self.product:
+            self.product = product
+            self.backup = None
+            self.place()
+        self.refresh_model()
+
+    def refresh_model(self):
+        path = find_backup(self.product) if self.product else None
+        if not path:
+            if self.model is None and self.backup != "warned":
+                log(f"no Bazecor backup found for {self.product}; open Bazecor with the "
+                    "keyboard connected once so it writes one")
+                self.backup = "warned"
+            return True
+        stamp = (path, os.path.getmtime(path))
+        if stamp != self.backup:
+            try:
+                self.model = load_model(self.product, path)
+            except Exception as e:  # a half-written backup must not kill the overlay
+                log(f"could not read {path}: {e}")
+                return True
+            self.backup = stamp
+            log(f"keymap from {path} ({len(self.model['keymap'])} layers)")
+            self.push("model", self.model)
+        return True
+
+    # show and hide
+
+    def cancel(self, name):
+        source = getattr(self, name)
+        if source:
+            GLib.source_remove(source)
+            setattr(self, name, 0)
+
+    def show(self):
+        self.cancel("pending")
+        self.push("layer", self.layer)
+        if not self.visible:
+            self.visible = True
+            self.win.show()
+            self.pass_clicks_through()
+            debug(f"show layer {self.layer}")
+        # Give the page a moment to draw the new layer before fading in.
+        self.pending = GLib.timeout_add(40, self.fade, self.cfg["opacity"])
+
+    def fade(self, opacity):
+        self.pending = 0
+        self.push("opacity", opacity)
+        return False
+
+    def hide(self):
+        self.cancel("timer")
+        self.cancel("pending")
+        if not self.visible:
+            return
+        self.visible = False
+        debug("hide")
+        self.push("opacity", 0)
+        self.pending = GLib.timeout_add(int(self.cfg["fade_ms"]) + 30, self.unmap)
+
+    def unmap(self):
+        self.pending = 0
+        if not self.visible:
+            self.win.hide()
+        return False
+
+    def on_timeout(self):
+        self.timer = 0
+        if not (self.pinned or self.held):
+            self.hide()
+        return False
+
+    # keyboard events
+
+    def on_packet(self, kind, value):
+        debug(f"packet type={kind} value={value}")
+        if kind == PKT_LAYER:
+            self.on_layer(value)
+        elif kind in (PKT_OVERLAY, PKT_OVERLAY_TAP) and value == EV_TAP:
+            self.on_tap()
+        elif kind in (PKT_OVERLAY, PKT_OVERLAY_HOLD) and value == EV_HOLD:
+            self.held = True
+            self.cancel("timer")
+            self.show()
+        elif kind in (PKT_OVERLAY, PKT_OVERLAY_HOLD) and value == EV_RELEASE:
+            if self.held:
+                self.held = False
+                if not self.pinned:
+                    self.hide()
+
+    def on_layer(self, layer):
+        self.layer = layer
+        base = self.model["defaultLayer"] if self.model else 0
+        self.cancel("timer")
+        if self.pinned or self.held:
+            self.push("layer", layer)
+        elif layer == base:
+            self.hide()
+        elif self.cfg["auto_show"]:
+            self.show()
+            if self.cfg["hide_after_ms"] > 0:
+                self.timer = GLib.timeout_add(int(self.cfg["hide_after_ms"]), self.on_timeout)
+
+    def on_tap(self):
+        """A Lens key tap (or SIGUSR1): pin the overlay up, or take it down."""
+        if self.visible:
+            self.pinned = False
+            self.hide()
+        else:
+            self.pinned = True
+            self.show()
+        return True
+
+
+def watch_hid():
+    def packet(kind, value):
+        what = {PKT_LAYER: "layer", PKT_OVERLAY: "lens key", PKT_OVERLAY_TAP: "lens tap key",
+                PKT_OVERLAY_HOLD: "lens hold key"}.get(kind, f"type {kind}")
+        print(f"{what}: {value}", flush=True)
+
+    Keyboard(None, lambda product: None, packet)
+    print("Change layers on the keyboard; Ctrl-C to stop.", flush=True)
+    GLib.MainLoop().run()
+
+
+def main():
+    global VERBOSE
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--preview", type=int, metavar="LAYER",
+                    help="show this layer (1 is the first) right away and keep it up")
+    ap.add_argument("--watch-hid", action="store_true",
+                    help="print the layer packets the keyboard sends, without an overlay")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+    VERBOSE = args.verbose
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    if args.watch_hid:
+        return watch_hid()
+    Overlay(load_config(), None if args.preview is None else max(0, args.preview - 1))
+    on_signal(GLib.PRIORITY_DEFAULT, signal.SIGTERM, Gtk.main_quit)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

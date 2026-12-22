@@ -1,0 +1,12 @@
+# dygma-lens settings. Restart after a change:
+#   systemctl --user restart dygma-lens
+
+# position = "bottom"     # top, bottom, center, or a corner like "bottom-right"
+# margin = 48             # gap to the screen edge, in pixels
+# width = 1100
+# monitor = 0             # screen number or part of its model name; unset = active screen
+# opacity = 0.85
+# hide_after_ms = 3000    # 0 keeps the overlay up for as long as the layer is on
+# auto_show = true        # show when the layer changes
+# show_underglow = false
+# layout = "en-US"
